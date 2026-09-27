@@ -1,3 +1,4 @@
+import SettingsSync from "@/core/SettingsSync";
 import Page from "@/utility/Page";
 import CStorage from "@/utility/storage/Cookie";
 import Early from "@/utility/storage/early_settings.json";
@@ -16,7 +17,12 @@ for (const [label, settings] of Object.entries(Theme.Values)) {
     Object.defineProperty(Theme, one, {
       get () { return LStorage[label][one]; },
       set (value) {
+        const previous = LStorage[label][one];
         LStorage[label][one] = value;
+        // Re-read through the getter so the sync module receives the properly
+        // typed value (e.g. a number for WikiExcerpt) rather than the raw
+        // string from the <select> element.
+        SettingsSync.notifyLocalChange(label, one, LStorage[label][one], previous);
 
         // Only settings in the manifest are mirrored onto <body>
         const entry = Early[label]?.[one];
