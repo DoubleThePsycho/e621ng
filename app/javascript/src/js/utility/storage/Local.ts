@@ -56,15 +56,13 @@ class LStorage extends StorageObject {
     TimeSwitch: false,
   };
 
-  // Account settings sync metadata -- see core/SettingsSync.ts. Revision/UserID
-  // are established only by a full GET; DirtyToken lets a GET detect whether a
-  // concurrent mutation (this tab or another sharing this localStorage)
-  // happened during its flight, so it knows not to clear Dirty.
+  // Account settings sync metadata, see core/SettingsSync.ts. Only a full GET
+  // sets UserID/Revision. The cache is dirty while DirtyToken != ReconciledToken.
   Sync = {
-    UserID: 0, // -1 forces a re-sync regardless of revision (used for guest edits)
+    UserID: 0, // -1 while a reconciliation is in progress
     Revision: 0,
-    Dirty: false,
     DirtyToken: "",
+    ReconciledToken: "",
   };
 
   // Site themes and other visual options
@@ -284,8 +282,8 @@ export const StorageKeys: StorageConfig<LStorage> = {
   "Sync": {
     UserID: "e6.sync.uid",
     Revision: "e6.sync.rev",
-    Dirty: "e6.sync.dirty",
     DirtyToken: "e6.sync.dtoken",
+    ReconciledToken: "e6.sync.rtoken",
   },
 
   "Theme": {
@@ -315,7 +313,7 @@ export const StorageKeys: StorageConfig<LStorage> = {
     Recommendations: "e6.posts.recommended.type",
     AutocompleteCache: { key: "e6.posts.acache", sync: true },
     VideoPlayer: { key: "e6.posts.video_player", sync: true },
-    VideoAutoPlay: "e6.posts.video_autoplay",
+    VideoAutoPlay: { key: "e6.posts.video_autoplay", sync: true },
 
     Video: {
       Volume: "e6.posts.video.volume",

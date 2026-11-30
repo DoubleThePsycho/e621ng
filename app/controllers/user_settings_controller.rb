@@ -25,7 +25,8 @@ class UserSettingsController < ApplicationController
   private
 
   def setting_params
-    params.require(:settings).permit(*UserSetting::ALLOWED_SETTINGS.keys)
+    # `expect` would silently drop unknown keys; require/permit raises on them (-> 403)
+    params.require(:settings).permit(*UserSetting::ALLOWED_SETTINGS.keys) # rubocop:disable Rails/StrongParametersExpect
   end
 
   # Guards against a stale tab whose session now belongs to a different account.

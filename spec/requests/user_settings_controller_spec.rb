@@ -52,18 +52,15 @@ RSpec.describe UserSettingsController do
         UserSetting.apply_changes!(other, "posts_video_player" => "native")
       end
 
-      it "returns 409 and does not return the active session's settings under the stale page's assumed identity" do
+      it "returns 409 without the active session's settings, for a mismatched or missing expected_user_id" do
         # This page still believes it's "user", but the session now belongs to "other".
-        get user_settings_path(format: :json, expected_user_id: user.id)
+        [{ expected_user_id: user.id }, {}].each do |params|
+          get user_settings_path(format: :json, **params)
 
-        expect(response).to have_http_status(:conflict)
-        expect(response.parsed_body["settings"]).to be_nil
-        expect(response.parsed_body["settings_revision"]).to be_nil
-      end
-
-      it "returns 409 when expected_user_id is missing entirely" do
-        get user_settings_path(format: :json)
-        expect(response).to have_http_status(:conflict)
+          expect(response).to have_http_status(:conflict)
+          expect(response.parsed_body["settings"]).to be_nil
+          expect(response.parsed_body["settings_revision"]).to be_nil
+        end
       end
     end
   end
@@ -147,6 +144,16 @@ RSpec.describe UserSettingsController do
         expect(user.reload.settings_revision).to eq(0)
       end
 
+      it "returns 403 without recreating settings when the account turns out to be deleted under the lock" do
+        allow(UserDeletion).to receive(:deleted?).and_return(true)
+
+        patch user_settings_path(format: :json, expected_user_id: user.id), params: { settings: { posts_video_player: "native" } }, as: :json
+
+        expect(response).to have_http_status(:forbidden)
+        expect(UserSetting.find_by(user_id: user.id)).to be_nil
+        expect(user.reload.settings_revision).to eq(0)
+      end
+
       it "rejects an empty settings hash without creating a row or bumping the revision" do
         # `settings: {}` is blank, so `params.require(:settings)` raises ParameterMissing
         # before the action body runs at all -- this pins down that observable behavior.
@@ -169,8 +176,8 @@ RSpec.describe UserSettingsController do
       it "only ever updates the signed-in account's own settings" do
         patch user_settings_path(format: :json, expected_user_id: other.id), params: { settings: { posts_video_player: "native" } }, as: :json
 
-        expect(UserSetting.find(user.id).settings).to eq("posts_video_player" => "native")
-        expect(UserSetting.find(other.id).settings).to eq("posts_video_player" => "native")
+        expect(UserSetting.find_by!(user_id: user.id).settings).to eq("posts_video_player" => "native")
+        expect(UserSetting.find_by!(user_id: other.id).settings).to eq("posts_video_player" => "native")
         expect(user.reload.settings_revision).to eq(1)
         expect(other.reload.settings_revision).to eq(1)
       end
@@ -181,20 +188,15 @@ RSpec.describe UserSettingsController do
 
       before { sign_in_as other }
 
-      it "returns 409 and does not modify the active session's account" do
+      it "returns 409 without modifying the active session's account, for a mismatched or missing expected_user_id" do
         # This stale page still believes it's "user", but the session now belongs to "other".
-        patch user_settings_path(format: :json, expected_user_id: user.id), params: { settings: { posts_video_player: "native" } }, as: :json
+        [{ expected_user_id: user.id }, {}].each do |params|
+          patch user_settings_path(format: :json, **params), params: { settings: { posts_video_player: "native" } }, as: :json
 
-        expect(response).to have_http_status(:conflict)
-        expect(UserSetting.find_by(user_id: other.id)).to be_nil
-        expect(other.reload.settings_revision).to eq(0)
-      end
-
-      it "returns 409 when expected_user_id is missing entirely" do
-        patch user_settings_path(format: :json), params: { settings: { posts_video_player: "native" } }, as: :json
-
-        expect(response).to have_http_status(:conflict)
-        expect(UserSetting.find_by(user_id: other.id)).to be_nil
+          expect(response).to have_http_status(:conflict)
+          expect(UserSetting.find_by(user_id: other.id)).to be_nil
+          expect(other.reload.settings_revision).to eq(0)
+        end
       end
     end
   end

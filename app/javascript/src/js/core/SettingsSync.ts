@@ -31,143 +31,169 @@ for (const label of ["Theme", "Posts", "Site"] as const) {
 
 export const SYNCED_SETTING_KEYS = Object.freeze(Object.keys(SYNCED_BY_KEY));
 
-/** This page's account/session assumption no longer holds (see isStaleSessionStatus). */
-class StaleSessionError extends Error {}
+const LOCK_NAME = "e6.settings-sync";
 
-function expectedUserParams (userId: number): { expected_user_id: number } {
-  return { expected_user_id: userId };
-}
-
-// 403/409 both mean this page's account/session assumption is wrong; both fail closed the
-// same way rather than trusting a rollback or an old value.
+// 401 (session revoked), 403 (logged out, CSRF, deleted account, or a key this backend
+// doesn't know) and 409 (the page's account no longer matches the session) all mean this
+// page can't trust its view of the account, so they fail closed: no rollback, no apply.
 function isStaleSessionStatus (status: number): boolean {
-  return status === 409 || status === 403;
+  return status === 401 || status === 403 || status === 409;
 }
 
+// Reconciliation has to be serialized across tabs (see sync()). Without Web Locks there's
+// no safe way to do that, so syncing is off in both directions and settings stay local.
+function hasWebLocks (): boolean {
+  return typeof navigator.locks?.request === "function";
+}
+
+function freshToken (): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+// The cache is dirty while DirtyToken differs from ReconciledToken. Local changes only ever
+// rotate DirtyToken, and a reconciliation only ever sets ReconciledToken to the DirtyToken
+// it saw before its GET, so no interleaving of tabs can make a change look reconciled.
+// (Clearing a shared boolean can't do that: it's a read followed by a write.)
+function markDirty (): void {
+  LStorage.Sync.DirtyToken = freshToken();
+}
+
+function isDirty (): boolean {
+  return LStorage.Sync.DirtyToken !== LStorage.Sync.ReconciledToken;
+}
+
+// All writes share one chain, so the server applies them in the order they were made.
+let tail: Promise<void> = Promise.resolve();
+let writeSeq = 0;
+const latestSeq = new Map<string, number>();
+// Rollback target per key with unsettled writes: the value before the first of them,
+// or the newest one the server has since confirmed.
+const base = new Map<string, unknown>();
+// A key's write that is queued but not yet sent. Further changes replace its value
+// rather than queueing more requests, so each key has at most one in flight and one waiting.
+const waiting = new Map<string, { value: unknown; seq: number }>();
+
+/**
+ * Records a local change to a setting and, for a logged-in user, queues it for the server.
+ * `value` must be the typed value the user picked, not one re-read from shared storage.
+ */
 function notifyLocalChange (label: string, name: string, value: unknown, previousValue: unknown): Promise<void> {
   const key = KEY_BY_PATH[`${label}.${name}`];
-  if (!key) return Promise.resolve(); // Not a server-syncable setting
+  if (!key || !LStorage.provider.isAvailable) return Promise.resolve();
 
-  if (CurrentUser.is.anonymous) {
-    LStorage.Sync.UserID = -1; // Forces a resync for whoever logs into this browser next
-    return Promise.resolve();
-  }
+  markDirty(); // Guests and lock-less browsers too, so the next synced load re-fetches
+  if (CurrentUser.is.anonymous || !hasWebLocks()) return Promise.resolve();
 
-  markDirty();
-  return pushChange(key, label as SyncGroup, name, value, previousValue);
+  const seq = ++writeSeq;
+  latestSeq.set(key, seq);
+  if (!base.has(key)) base.set(key, previousValue);
+
+  const queued = waiting.has(key);
+  waiting.set(key, { value, seq });
+  if (queued) return tail; // The waiting write will send this value instead
+
+  const userId = CurrentUser.id;
+  tail = tail
+    .then(() => {
+      const next = waiting.get(key);
+      waiting.delete(key);
+      return performPatch(key, label as SyncGroup, name, next.value, next.seq, userId);
+    })
+    .catch((e) => log.error("Unexpected settings write failure:", e));
+  return tail;
 }
 
-const pendingByKey = new Map<string, Promise<void>>();
-const generationByKey = new Map<string, number>();
-
-function nextGeneration (key: string): number {
-  const generation = (generationByKey.get(key) ?? 0) + 1;
-  generationByKey.set(key, generation);
-  return generation;
-}
-
-// Only a full GET may advance Sync.Revision or clear Dirty; a PATCH confirms one key,
-// not the full account state.
-function recordFullSync (userId: number, revision: number, dirtyTokenAtStart: string): void {
-  LStorage.Sync.Revision = LStorage.Sync.UserID === userId
-    ? Math.max(LStorage.Sync.Revision, revision)
-    : revision;
-  LStorage.Sync.UserID = userId;
-
-  // DirtyToken having changed since dirtyTokenAtStart means some mutation (this tab or
-  // another sharing this localStorage) happened during this GET's flight and was never
-  // accounted for by it, so Dirty must survive.
-  if (LStorage.Sync.DirtyToken === dirtyTokenAtStart) LStorage.Sync.Dirty = false;
-}
-
-function markDirty (): void {
-  LStorage.Sync.Dirty = true;
-  LStorage.Sync.DirtyToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-function pushChange (key: string, label: SyncGroup, name: string, value: unknown, previousValue: unknown): Promise<void> {
-  const generation = nextGeneration(key);
-  const previous = pendingByKey.get(key);
-  const current = previous
-    ? previous.then(() => performPatch(key, label, name, value, previousValue, generation))
-    : performPatch(key, label, name, value, previousValue, generation);
-  pendingByKey.set(key, current);
-  return current;
-}
-
-// Waits until this tab has no settings writes in flight, so a reload (see sync()) can't
-// abort one mid-request. Re-snapshots after each wait since a new write can be queued
-// while still waiting on the previous batch.
-async function waitForPendingWrites (): Promise<void> {
-  for (;;) {
-    const snapshot = new Map(pendingByKey);
-    if (snapshot.size === 0) return;
-
-    await Promise.allSettled(snapshot.values());
-
-    let unchanged = pendingByKey.size === snapshot.size;
-    if (unchanged) {
-      for (const [key, tail] of pendingByKey) {
-        if (snapshot.get(key) === tail) continue;
-        unchanged = false;
-        break;
-      }
-    }
-    if (unchanged) return;
-  }
-}
-
-async function performPatch (key: string, label: SyncGroup, name: string, value: unknown, previousValue: unknown, generation: number): Promise<void> {
+async function performPatch (key: string, label: SyncGroup, name: string, value: unknown, seq: number, userId: number): Promise<void> {
+  let status = 0;
   try {
     const response = await HTTP.request("/user_settings.json", {
       method: "PATCH",
-      params: expectedUserParams(CurrentUser.id),
+      params: { expected_user_id: userId },
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ settings: { [key]: value } }),
     });
 
-    if (isStaleSessionStatus(response.status)) throw new StaleSessionError();
-    if (!response.ok) throw new Error(`Request failed: ${response.status}`);
-  } catch (e) {
-    log.error(`Failed to save setting "${key}":`, e);
-
-    if (generationByKey.get(key) !== generation) return; // Superseded by a newer attempt
-
-    if (e instanceof StaleSessionError) {
-      markDirty();
-      ToastManager.alert("Your session has changed. Please reload the page to continue.");
+    if (response.ok) {
+      if (latestSeq.get(key) === seq) base.delete(key);
+      else base.set(key, value); // The server has this one; a newer write is still queued
       return;
     }
-
-    if (LStorage[label][name] === value) { // Only roll back if nothing newer moved the value on
-      LStorage[label][name] = previousValue;
-      markDirty(); // A full GET may have cleared Dirty since this change first set it
-      ToastManager.alert("Failed to save your setting. Please try again.");
-    }
+    status = response.status;
+    log.error(`Failed to save setting "${key}": ${status}`);
+  } catch (e) {
+    log.error(`Failed to save setting "${key}":`, e);
   }
+
+  if (latestSeq.get(key) !== seq) return; // A newer write for this setting settles it
+
+  if (isStaleSessionStatus(status)) {
+    base.delete(key);
+    markDirty();
+    ToastManager.alert("Your session has changed. Please reload the page to continue.");
+    return;
+  }
+
+  const target = base.get(key);
+  base.delete(key);
+  if (LStorage[label][name] === value) LStorage[label][name] = target; // Unless another tab moved it on
+  markDirty();
+  ToastManager.alert("Failed to save your setting. Please try again.");
+}
+
+/** Waits for every queued write, including ones queued while waiting. */
+async function drain (): Promise<void> {
+  let current: Promise<void>;
+  do {
+    current = tail;
+    await current;
+  } while (current !== tail);
+}
+
+// Runs under the cross-tab lock, so these checks and writes can't interleave with another
+// tab's reconciliation. Returns whether any setting changed.
+function reconcile (userId: number, settings: Record<string, unknown>, revision: number, tokenAtStart: string): boolean {
+  if (LStorage.Sync.DirtyToken !== tokenAtStart) {
+    log.log("Discarding settings fetched while a setting changed");
+    return false;
+  }
+  // Revisions are only comparable within one account
+  if (LStorage.Sync.UserID === userId && revision < LStorage.Sync.Revision) {
+    log.log("Discarding a stale settings response");
+    return false;
+  }
+
+  // Mark the cache as mid-reconciliation first, so an interruption can't leave partial
+  // values or metadata looking synced, or one account's revision under another's id
+  LStorage.Sync.ReconciledToken = freshToken();
+  LStorage.Sync.UserID = -1;
+
+  let changed = false;
+  for (const [key, { label, name }] of Object.entries(SYNCED_BY_KEY)) {
+    if (!(key in settings)) continue; // The server has no opinion on this one
+    if (LStorage[label][name] === settings[key]) continue;
+
+    LStorage[label][name] = settings[key];
+    changed = true;
+  }
+
+  LStorage.Sync.Revision = revision;
+  LStorage.Sync.UserID = userId;
+  LStorage.Sync.ReconciledToken = tokenAtStart;
+  return changed;
 }
 
 async function sync (): Promise<void> {
-  if (CurrentUser.is.anonymous) return;
+  if (CurrentUser.is.anonymous || !LStorage.provider.isAvailable || !hasWebLocks()) return;
 
   const userId = CurrentUser.id;
-  const revision = CurrentUser.settingsRevision;
-
-  if (!LStorage.Sync.Dirty && LStorage.Sync.UserID === userId && LStorage.Sync.Revision === revision) {
+  if (!isDirty() && LStorage.Sync.UserID === userId && LStorage.Sync.Revision === CurrentUser.settingsRevision) {
     log.log("Settings already in sync");
     return;
   }
 
-  const generationAtStart: Record<string, number> = {};
-  for (const key of Object.keys(SYNCED_BY_KEY))
-    generationAtStart[key] = generationByKey.get(key) ?? 0;
-  const dirtyTokenAtStart = LStorage.Sync.DirtyToken;
-
-  let settings: Record<string, unknown>;
-  let fetchedRevision: number;
   try {
-    const response = await HTTP.get("/user_settings.json", expectedUserParams(userId));
-
+    const tokenAtStart = LStorage.Sync.DirtyToken;
+    const response = await HTTP.get("/user_settings.json", { expected_user_id: userId });
     if (isStaleSessionStatus(response.status)) {
       markDirty();
       return;
@@ -175,39 +201,17 @@ async function sync (): Promise<void> {
     if (!response.ok) throw new Error(`Request failed: ${response.status}`);
 
     const data = await response.json() as { settings: Record<string, unknown>; settings_revision: number };
-    settings = data.settings || {};
-    fetchedRevision = data.settings_revision;
-  } catch (e) {
-    log.error("Failed to fetch settings:", e);
-    return; // Retry on the next normal page load
-  }
 
-  // A concurrent GET (this tab or another) can resolve out of order; discard this one if a
-  // newer revision for this account already landed. Different accounts' revisions aren't
-  // comparable, so this only applies when UserID still matches.
-  if (LStorage.Sync.UserID === userId && fetchedRevision < LStorage.Sync.Revision) {
-    log.log("Discarding a stale GET response (a newer one already landed)");
-    return;
-  }
+    // The lock is only taken once the response is in, never across the request
+    const changed = await navigator.locks.request(LOCK_NAME, () => reconcile(userId, data.settings || {}, data.settings_revision, tokenAtStart));
+    if (!changed) return;
 
-  let needsReload = false;
-  for (const [key, { label, name }] of Object.entries(SYNCED_BY_KEY)) {
-    if (!(key in settings)) continue; // Server has no opinion on this key
-
-    if ((generationByKey.get(key) ?? 0) !== generationAtStart[key]) continue; // Changed locally during this GET
-
-    const value = settings[key];
-    if (LStorage[label][name] === value) continue;
-
-    LStorage[label][name] = value;
-    needsReload = true; // Some page JS reads a synced setting before this GET can resolve
-  }
-
-  recordFullSync(userId, fetchedRevision, dirtyTokenAtStart);
-
-  if (needsReload) {
-    await waitForPendingWrites();
+    // Some page JS read the old values before this could run. Reload once this tab's own
+    // writes have settled, so the reload can't abort one the user believes was saved.
+    await drain();
     window.location.reload();
+  } catch (e) {
+    log.error("Failed to sync settings:", e); // Nothing was recorded; the next page load retries
   }
 }
 

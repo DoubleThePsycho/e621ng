@@ -4,8 +4,6 @@
 # preferences. One row per user; `users.settings_revision` is bumped on every
 # change so a normal page load can detect staleness without querying this table.
 class UserSetting < ApplicationRecord
-  self.primary_key = :user_id
-
   belongs_to :user
 
   # Keys the client may persist, and the primitive JSON type each accepts.
@@ -25,13 +23,10 @@ class UserSetting < ApplicationRecord
     "posts_sticky_search" => :boolean,
     "posts_autocomplete_cache" => :boolean,
     "posts_video_player" => :string,
+    "posts_video_auto_play" => :boolean,
     "site_events" => :boolean,
     "site_time_switch" => :boolean,
   }.freeze
-
-  def self.valid_key?(key)
-    ALLOWED_SETTINGS.key?(key.to_s)
-  end
 
   def self.valid_value?(key, value)
     case ALLOWED_SETTINGS[key.to_s]
@@ -42,19 +37,18 @@ class UserSetting < ApplicationRecord
     end
   end
 
-  # Locks the user row first so concurrent writers (including the first
-  # write, which creates this row) can't lose each other's change or race
-  # the increment. An empty `changes` is a no-op.
+  # Merges `changes` and bumps the revision atomically under the user row lock,
+  # the same lock UserDeletion takes, so a request that authenticated before a
+  # deletion can't recreate the row after it. The increment skips validations
+  # and callbacks, which legacy accounts might not pass.
   def self.apply_changes!(user, changes)
-    return [user.settings_revision, find_by(user_id: user.id)&.settings || {}] if changes.blank?
+    user.with_lock do
+      raise User::PrivilegeError, "Account deleted" if UserDeletion.deleted?(user)
 
-    transaction do
-      locked_user = User.lock.find(user.id)
-      record = find_or_initialize_by(user_id: locked_user.id)
-      record.settings = record.settings.merge(changes.stringify_keys)
-      record.save!
-      locked_user.update!(settings_revision: locked_user.settings_revision + 1)
-      [locked_user.settings_revision, record.settings]
+      record = find_or_initialize_by(user: user)
+      record.update!(settings: record.settings.merge(changes))
+      user.increment!(:settings_revision)
+      [user.settings_revision, record.settings]
     end
   end
 end
