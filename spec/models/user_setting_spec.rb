@@ -30,9 +30,13 @@ RSpec.describe UserSetting do
       ["posts_wiki_excerpt", 2, true],
       ["posts_wiki_excerpt", "2", false], # No coercion
       ["posts_video_auto_play", true, true],
+      ["theme_logo", "a" * 256, true],
+      ["theme_logo", "a" * 257, false],
+      ["theme_logo", "é" * 128, true], # 256 bytes
+      ["theme_logo", "é" * 129, false], # 258 bytes, though only 129 characters
       ["some_arbitrary_key", "anything", false],
     ].each do |key, value, expected|
-      it "#{expected ? 'accepts' : 'rejects'} #{value.inspect} for #{key}" do
+      it "#{expected ? 'accepts' : 'rejects'} #{value.to_s.truncate(20).inspect} (#{value.to_s.bytesize} bytes) for #{key}" do
         expect(described_class.valid_value?(key, value)).to be(expected)
       end
     end

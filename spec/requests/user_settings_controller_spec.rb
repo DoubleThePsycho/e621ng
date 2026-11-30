@@ -154,6 +154,23 @@ RSpec.describe UserSettingsController do
         expect(user.reload.settings_revision).to eq(0)
       end
 
+      it "returns 400 for settings that aren't an object, without creating a row or bumping the revision" do
+        [{ settings: "posts_video_player" }, { settings: ["posts_video_player"] }, { settings: 1 }, {}].each do |body|
+          patch user_settings_path(format: :json, expected_user_id: user.id), params: body, as: :json
+
+          expect(response).to have_http_status(:bad_request), "for #{body.inspect}"
+        end
+        expect(user.reload.settings_revision).to eq(0)
+        expect(UserSetting.find_by(user_id: user.id)).to be_nil
+      end
+
+      it "rejects a string longer than 256 bytes with 422" do
+        patch user_settings_path(format: :json, expected_user_id: user.id), params: { settings: { theme_logo: "a" * 257 } }, as: :json
+
+        expect(response).to have_http_status(:unprocessable_content)
+        expect(user.reload.settings_revision).to eq(0)
+      end
+
       it "rejects an empty settings hash without creating a row or bumping the revision" do
         # `settings: {}` is blank, so `params.require(:settings)` raises ParameterMissing
         # before the action body runs at all -- this pins down that observable behavior.

@@ -28,10 +28,13 @@ class UserSetting < ApplicationRecord
     "site_time_switch" => :boolean,
   }.freeze
 
+  # Generous for any real option name; the option lists themselves stay in the frontend.
+  MAX_STRING_BYTES = 256
+
   def self.valid_value?(key, value)
     case ALLOWED_SETTINGS[key.to_s]
     when :boolean then [true, false].include?(value)
-    when :string then value.is_a?(String)
+    when :string then value.is_a?(String) && value.bytesize <= MAX_STRING_BYTES
     when :integer then value.is_a?(Integer)
     else false
     end

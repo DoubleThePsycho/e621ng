@@ -13,6 +13,9 @@ class UserSettingsController < ApplicationController
   end
 
   def update
+    # A string or array here would make `permit` raise NoMethodError (a 500)
+    return render_expected_error(400, "settings must be an object") unless params[:settings].is_a?(ActionController::Parameters)
+
     changes = setting_params.to_h
 
     invalid_pair = changes.find { |key, value| !UserSetting.valid_value?(key, value) }
